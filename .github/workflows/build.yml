@@ -1,0 +1,259 @@
+name: Build NEET Wallpaper
+on: [push, workflow_dispatch]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project
+        run: |
+          set -e
+          IMG=$(ls | grep -iE '\.(png|jpe?g)$' | head -1)
+          if [ -z "$IMG" ]; then echo "Pehle apni wallpaper image upload karo"; exit 1; fi
+          EXT=$(echo "${IMG##*.}" | tr 'A-Z' 'a-z'); [ "$EXT" = "jpeg" ] && EXT=jpg
+          P=proj/app/src/main
+          mkdir -p $P/java/com/shankar/neetwall $P/res/xml $P/res/drawable-nodpi
+          cp "$IMG" $P/res/drawable-nodpi/bg.$EXT
+
+          cat > proj/settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'NeetWallpaper'
+          include ':app'
+          EOF
+
+          cat > proj/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF
+
+          echo "org.gradle.jvmargs=-Xmx2g" > proj/gradle.properties
+
+          cat > proj/app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.shankar.neetwall'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.shankar.neetwall'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat > $P/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application android:label="NEET Wallpaper" android:icon="@android:drawable/ic_menu_today">
+                  <service android:name=".NeetWallpaper" android:label="NEET Countdown"
+                      android:permission="android.permission.BIND_WALLPAPER" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.service.wallpaper.WallpaperService" />
+                      </intent-filter>
+                      <meta-data android:name="android.service.wallpaper" android:resource="@xml/wallpaper" />
+                  </service>
+                  <activity android:name=".SetActivity" android:exported="true"
+                      android:theme="@android:style/Theme.Translucent.NoTitleBar">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > $P/res/xml/wallpaper.xml <<'EOF'
+          <wallpaper xmlns:android="http://schemas.android.com/apk/res/android" />
+          EOF
+
+          cat > $P/java/com/shankar/neetwall/SetActivity.java <<'EOF'
+          package com.shankar.neetwall;
+
+          import android.app.Activity;
+          import android.app.WallpaperManager;
+          import android.content.ComponentName;
+          import android.content.Intent;
+          import android.os.Bundle;
+
+          public class SetActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  try {
+                      Intent i = new Intent(WallpaperManager.ACTION_CHANGE_LIVE_WALLPAPER);
+                      i.putExtra(WallpaperManager.EXTRA_LIVE_WALLPAPER_COMPONENT,
+                              new ComponentName(this, NeetWallpaper.class));
+                      startActivity(i);
+                  } catch (Exception e) {
+                      try { startActivity(new Intent(WallpaperManager.ACTION_LIVE_WALLPAPER_CHOOSER)); }
+                      catch (Exception ignored) { }
+                  }
+                  finish();
+              }
+          }
+          EOF
+
+          cat > $P/java/com/shankar/neetwall/NeetWallpaper.java <<'EOF'
+          package com.shankar.neetwall;
+
+          import android.graphics.Bitmap;
+          import android.graphics.BitmapFactory;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.graphics.RectF;
+          import android.graphics.Typeface;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.service.wallpaper.WallpaperService;
+          import android.view.SurfaceHolder;
+          import java.util.Calendar;
+          import java.util.TimeZone;
+
+          public class NeetWallpaper extends WallpaperService {
+              @Override
+              public Engine onCreateEngine() { return new NeetEngine(); }
+
+              class NeetEngine extends Engine {
+                  private final Handler handler = new Handler(Looper.getMainLooper());
+                  private final Runnable tick = this::drawFrame;
+                  private final Paint bmpPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+                  private final Paint num = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Paint sec = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final Paint small = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final long target;
+                  private boolean visible;
+                  private Bitmap bg;
+                  private int sw, sh;
+
+                  NeetEngine() {
+                      Calendar c = Calendar.getInstance(TimeZone.getTimeZone("Asia/Kolkata"));
+                      c.clear();
+                      c.set(2027, Calendar.MAY, 2, 14, 0, 0);   // NEET date: 2 May 2027, 2 PM
+                      target = c.getTimeInMillis();
+                      Typeface tf = Typeface.create("sans-serif-condensed", Typeface.BOLD);
+                      num.setTypeface(tf);
+                      num.setTextAlign(Paint.Align.CENTER);
+                      sec.setTypeface(tf);
+                      sec.setColor(0xFFFF2B2B);
+                      small.setTypeface(tf);
+                  }
+
+                  @Override
+                  public void onCreate(SurfaceHolder holder) {
+                      super.onCreate(holder);
+                      bg = BitmapFactory.decodeResource(getResources(), R.drawable.bg);
+                  }
+
+                  @Override
+                  public void onVisibilityChanged(boolean v) {
+                      visible = v;
+                      if (v) drawFrame(); else handler.removeCallbacks(tick);
+                  }
+
+                  @Override
+                  public void onSurfaceChanged(SurfaceHolder holder, int format, int w, int h) {
+                      super.onSurfaceChanged(holder, format, w, h);
+                      sw = w; sh = h;
+                      drawFrame();
+                  }
+
+                  @Override
+                  public void onSurfaceDestroyed(SurfaceHolder holder) {
+                      super.onSurfaceDestroyed(holder);
+                      visible = false;
+                      handler.removeCallbacks(tick);
+                  }
+
+                  @Override
+                  public void onDestroy() {
+                      super.onDestroy();
+                      handler.removeCallbacks(tick);
+                  }
+
+                  private void drawFrame() {
+                      SurfaceHolder holder = getSurfaceHolder();
+                      Canvas c = null;
+                      try {
+                          c = holder.lockCanvas();
+                          if (c != null) render(c);
+                      } finally {
+                          if (c != null) holder.unlockCanvasAndPost(c);
+                      }
+                      handler.removeCallbacks(tick);
+                      if (visible) handler.postDelayed(tick, 1000 - (System.currentTimeMillis() % 1000));
+                  }
+
+                  private String two(long x) { return x < 10 ? "0" + x : String.valueOf(x); }
+
+                  private void render(Canvas c) {
+                      if (sw == 0 || sh == 0) { sw = c.getWidth(); sh = c.getHeight(); }
+                      c.drawColor(0xFF120D09);
+                      float ratio = bg != null ? (float) bg.getWidth() / bg.getHeight() : 941f / 1672f;
+                      float A = Math.max(sw, sh * ratio);
+                      float H = A / ratio;
+                      float L = (sw - A) / 2f, T = (sh - H) / 2f;
+                      if (bg != null) c.drawBitmap(bg, null, new RectF(L, T, L + A, T + H), bmpPaint);
+
+                      long diff = Math.max(0, target - System.currentTimeMillis());
+                      long d = diff / 86400000L, h = (diff / 3600000L) % 24, m = (diff / 60000L) % 60, s = (diff / 1000L) % 60;
+
+                      float size = A * 0.105f;
+                      num.setTextSize(size);
+                      num.setShadowLayer(A * 0.015f, 0, A * 0.003f, 0x99000000);
+                      float y = T + H * 0.526f + size * 0.36f;
+                      num.setColor(0xFFF5B82E);
+                      c.drawText(String.valueOf(d), L + A * 0.308f, y, num);
+                      num.setColor(Color.WHITE);
+                      c.drawText(two(h), L + A * 0.502f, y, num);
+                      c.drawText(two(m), L + A * 0.696f, y, num);
+
+                      float ss = A * 0.075f;
+                      sec.setTextSize(ss);
+                      sec.setShadowLayer(A * 0.02f, 0, 0, 0x99FF1E1E);
+                      small.setTextSize(ss * 0.38f);
+                      small.setColor(0xFFFF2B2B);
+                      small.setLetterSpacing(0.25f);
+                      small.setShadowLayer(A * 0.01f, 0, 0, 0x99000000);
+                      String st = two(s), lbl = "SECONDS";
+                      float gap = ss * 0.15f, wS = sec.measureText(st), wL = small.measureText(lbl);
+                      float x0 = L + A / 2f - (wS + gap + wL) / 2f;
+                      float ys = T + H * 0.606f + ss * 0.36f;
+                      c.drawText(st, x0, ys, sec);
+                      c.drawText(lbl, x0 + wS + gap, ys, small);
+
+                      small.setTextSize(A * 0.026f);
+                      small.setColor(0xB3FFFFFF);
+                      small.setLetterSpacing(0.18f);
+                      String dt = "EXAM \u00B7 2 MAY 2027";
+                      float wd = small.measureText(dt);
+                      c.drawText(dt, L + A / 2f - wd / 2f, T + H * 0.634f + A * 0.026f, small);
+                  }
+              }
+          }
+          EOF
+      - name: Build APK
+        working-directory: proj
+        run: gradle assembleDebug --no-daemon
+      - name: Publish APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp proj/app/build/outputs/apk/debug/app-debug.apk NEET-Wallpaper.apk
+          gh release delete latest -y --cleanup-tag || true
+          gh release create latest NEET-Wallpaper.apk --title "NEET Wallpaper" --notes "NEET-Wallpaper.apk download karke install karo"
